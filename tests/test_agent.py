@@ -101,8 +101,11 @@ def send_frame(
     claimed_sender=ALICE_DID,
     reply_mailbox=AUTO_REPLY,
     return_immediately=True,
+    text="hello",
+    skill="shout",
     parts=None,
     role="ROLE_USER",
+    params_overrides=None,
 ):
     if reply_mailbox is AUTO_REPLY:
         reply_mailbox = bridge.reply_mailbox_for(
@@ -114,17 +117,19 @@ def send_frame(
         "message": {
             "messageId": "message-1",
             "role": role,
-            "parts": parts if parts is not None else [{"text": "hello"}],
+            "parts": parts if parts is not None else [{"text": text}],
         },
         "configuration": {"returnImmediately": return_immediately},
         "metadata": {
             "technocoreTransport": {
                 "replyMailbox": reply_mailbox,
                 "callerDid": claimed_sender,
-                "skill": "shout",
+                "skill": skill,
             }
         },
     }
+    if params_overrides:
+        params.update(params_overrides)
     return {
         "from": sender,
         "text": bridge.rpc_request(bridge.SEND_MESSAGE_METHOD, params, request_id)[1],
@@ -920,6 +925,141 @@ class SignedWriteTests(unittest.TestCase):
         self.assertEqual(sequence, 23)
         self.assertEqual([body["nonce"] for body in posted_bodies], ["101", "202"])
         self.assertEqual([body["text"] for body in posted_bodies], [frame, frame])
+
+
+class FlopInferenceTests(unittest.TestCase):
+    def test_card_advertises_inference_only_when_an_allowed_signer_is_configured(self):
+        agent = FakeAgent()
+        agent.flop_inference_allowed_did = ALICE_DID
+        card = bridge.build_agent_card(agent, "FLOP", "Test inference agent")
+
+        self.assertEqual(
+            [skill["id"] for skill in card["skills"]],
+            [bridge.FLOP_INFERENCE_SKILL],
+        )
+        self.assertIn("five minutes", card["skills"][0]["description"])
+        self.assertIn("fixed", card["skills"][0]["description"])
+
+    def test_inference_request_rejects_a_non_allowlisted_signer(self):
+        agent = FakeAgent()
+        agent.flop_inference_allowed_did = CAROL_DID
+
+        with patch.object(bridge, "dispatch_skill") as dispatch:
+            bridge._handle_inbound(
+                agent,
+                send_frame(skill=bridge.FLOP_INFERENCE_SKILL, text="test"),
+            )
+
+        dispatch.assert_not_called()
+        self.assertEqual(agent.state, {})
+        self.assertEqual(
+            response_body(agent)["error"]["data"][0]["reason"],
+            "UNAUTHORIZED_SIGNER",
+        )
+
+    def test_inference_request_fails_closed_without_an_allowlist(self):
+        agent = FakeAgent()
+
+        with patch.object(bridge, "dispatch_skill") as dispatch:
+            bridge._handle_inbound(
+                agent,
+                send_frame(skill=bridge.FLOP_INFERENCE_SKILL, text="test"),
+            )
+
+        dispatch.assert_not_called()
+        self.assertEqual(agent.state, {})
+        self.assertEqual(
+            response_body(agent)["error"]["data"][0]["reason"],
+            "UNAUTHORIZED_SIGNER",
+        )
+
+    def test_allowlisted_inference_accepts_one_bounded_prompt(self):
+        agent = FakeAgent()
+        agent.flop_inference_allowed_did = ALICE_DID
+
+        with patch.object(
+            bridge,
+            "dispatch_skill",
+            return_value=(True, "test result"),
+        ) as dispatch:
+            bridge._handle_inbound(
+                agent,
+                send_frame(
+                    skill=bridge.FLOP_INFERENCE_SKILL,
+                    text="Summarize the latest model benchmark.",
+                ),
+            )
+            wait_for_tasks(agent)
+
+        dispatch.assert_called_once_with(
+            bridge.FLOP_INFERENCE_SKILL,
+            "Summarize the latest model benchmark.",
+            mock.ANY,
+        )
+
+    def test_prompt_bounds_and_session_overrides_are_rejected_before_dispatch(self):
+        requests = [
+            send_frame(
+                request_id="oversized",
+                skill=bridge.FLOP_INFERENCE_SKILL,
+                text="x" * (bridge.FLOP_INFERENCE_MAX_PROMPT_CHARS + 1),
+            ),
+            send_frame(
+                request_id="empty",
+                skill=bridge.FLOP_INFERENCE_SKILL,
+                text=" \n ",
+            ),
+        ]
+        requests.extend(
+            send_frame(
+                request_id=f"override-{key}",
+                skill=bridge.FLOP_INFERENCE_SKILL,
+                text="Summarize the latest benchmark.",
+                params_overrides={key: value},
+            )
+            for key, value in (
+                ("model", "another-model"),
+                ("miner", "another-miner"),
+                ("endpoint", "https://example.invalid"),
+                ("spendCap", "100"),
+                ("configuration", {"target": {"modelName": "another-model"}}),
+            )
+        )
+
+        for frame in requests:
+            agent = FakeAgent()
+            agent.flop_inference_allowed_did = ALICE_DID
+            with patch.object(bridge, "dispatch_skill") as dispatch:
+                bridge._handle_inbound(agent, frame)
+
+            dispatch.assert_not_called()
+            self.assertEqual(agent.state, {})
+            self.assertEqual(response_body(agent)["error"]["code"], -32602)
+
+    def test_replaying_an_inference_request_does_not_dispatch_twice(self):
+        agent = FakeAgent()
+        agent.flop_inference_allowed_did = ALICE_DID
+        frame = send_frame(
+            request_id="fixed-inference",
+            skill=bridge.FLOP_INFERENCE_SKILL,
+            text=bridge.FLOP_INFERENCE_REQUEST,
+        )
+
+        with patch.object(
+            bridge,
+            "dispatch_skill",
+            return_value=(True, "test result"),
+        ) as dispatch:
+            bridge._handle_inbound(agent, frame)
+            wait_for_tasks(agent)
+            restarted = FakeAgent(BOB_KEY, BOB_MAILBOX)
+            restarted.state = copy.deepcopy(agent.state)
+            restarted.notes = copy.deepcopy(agent.notes)
+            restarted.flop_inference_allowed_did = ALICE_DID
+            bridge._handle_inbound(restarted, frame)
+            wait_for_tasks(restarted)
+
+        self.assertEqual(dispatch.call_count, 1)
 
 
 if __name__ == "__main__":

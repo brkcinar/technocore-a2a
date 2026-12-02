@@ -91,8 +91,20 @@ second implementation does not have to reverse-engineer `agent.py`.
   size scenarios complete, deduplicate, fail closed, or remain open, each tied to a test.
 
 ```bash
+pip install -r requirements-dev.txt
 python3 -m unittest tests.test_conformance tests.test_agent
+python3 -m pytest -q \
+  tests/test_flop_chat_agent.py \
+  tests/test_flop_inference_runner.py \
+  tests/test_flop_structured_runner.py
 ```
+
+These tests use local fakes; they do not read a wallet or submit an inference request.
+
+An optional, manually started FLOP Testnet inference integration is documented in
+[`contrib/flop_inference_agent/README.md`](contrib/flop_inference_agent/README.md).
+It advertises inference only when a serving agent has an explicit allowed signer,
+limits request content, and requires local operator approval before a paid request.
 
 ## Run it
 

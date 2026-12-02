@@ -92,6 +92,10 @@ ACTIVE_TASK_MAX = 64
 
 SEND_MESSAGE_METHOD = "SendMessage"
 CANCEL_TASK_METHOD = "CancelTask"
+FLOP_INFERENCE_SKILL = "flop-testnet-inference"
+FLOP_INFERENCE_REQUEST = "REQUEST FLOP TESTNET INFERENCE"
+FLOP_INFERENCE_MAX_PROMPT_CHARS = 2000
+FLOP_INFERENCE_APPROVAL_TIMEOUT_SECONDS = 5 * 60
 
 MAILBOX_RE = re.compile(r"^mb-p-[a-z0-9][a-z0-9_-]{0,42}$")
 TASK_ID_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -986,6 +990,29 @@ def task_artifact_set(
 
 
 def build_agent_card(agent: Agent, name: str, description: str) -> dict:
+    if getattr(agent, "flop_inference_allowed_did", None):
+        skills = [
+            {
+                "id": FLOP_INFERENCE_SKILL,
+                "name": "FLOP Testnet inference",
+                "description": (
+                    f"Stage one plain-text prompt up to {FLOP_INFERENCE_MAX_PROMPT_CHARS} "
+                    "characters for local operator approval. Model, miner, endpoint, "
+                    "and spend cap are fixed. Approval expires after five minutes."
+                ),
+                "tags": ["testnet", "inference", "operator-approval"],
+            }
+        ]
+    else:
+        skills = [
+            {
+                "id": "shout",
+                "name": "shout",
+                "description": "Upper-cases the given text and appends emphasis. Demo skill "
+                "proving the delegation mechanism; swap dispatch_skill() for real work.",
+                "tags": ["demo"],
+            }
+        ]
     return {
         "name": name,
         "description": description,
@@ -997,15 +1024,7 @@ def build_agent_card(agent: Agent, name: str, description: str) -> dict:
             }
         ],
         "version": APP_VERSION,
-        "skills": [
-            {
-                "id": "shout",
-                "name": "shout",
-                "description": "Upper-cases the given text and appends emphasis. Demo skill "
-                "proving the delegation mechanism; swap dispatch_skill() for real work.",
-                "tags": ["demo"],
-            }
-        ],
+        "skills": skills,
         "capabilities": {"streaming": False, "pushNotifications": False},
         "defaultInputModes": ["text/plain"],
         "defaultOutputModes": ["text/plain"],
@@ -1478,6 +1497,23 @@ def _reply(agent: Agent, reply_mailbox: str | None, text: str) -> None:
         print(f"{APP_NAME}: could not deliver reply to {reply_mailbox}: {exc}", file=sys.stderr)
 
 
+def _contains_inference_override(value: object) -> bool:
+    """Reject request fields that could be mistaken for mutable session settings."""
+    forbidden_tokens = ("model", "miner", "endpoint", "spend", "escrow")
+    if isinstance(value, dict):
+        for key, child in value.items():
+            normalized = "".join(char for char in str(key).lower() if char.isalnum())
+            if (
+                any(token in normalized for token in forbidden_tokens)
+                or normalized in {"budget", "amount", "cost"}
+                or _contains_inference_override(child)
+            ):
+                return True
+    elif isinstance(value, list):
+        return any(_contains_inference_override(child) for child in value)
+    return False
+
+
 def _handle_message_send(agent: Agent, message: dict, req_id: str | int, params: dict) -> None:
     caller_did, caller_error = _verified_caller(message, params)
     if caller_error is not None:
@@ -1575,6 +1611,51 @@ def _handle_message_send(agent: Agent, message: dict, req_id: str | int, params:
             ),
         )
         return
+    if skill == FLOP_INFERENCE_SKILL:
+        allowed_did = getattr(agent, "flop_inference_allowed_did", None)
+        if caller_did != allowed_did:
+            _reply(
+                agent,
+                reply_mailbox,
+                rpc_error(
+                    req_id,
+                    -32003,
+                    "inference requests are not authorized for this signer",
+                    reason="UNAUTHORIZED_SIGNER",
+                ),
+            )
+            return
+        if _contains_inference_override(params):
+            _reply(
+                agent,
+                reply_mailbox,
+                rpc_error(
+                    req_id,
+                    -32602,
+                    "model, miner, endpoint, and spend settings are fixed by this agent",
+                    field="params",
+                ),
+            )
+            return
+        if (
+            len(parts) != 1
+            or len(text_parts) != 1
+            or not text_parts[0].strip()
+            or len(text_parts[0]) > FLOP_INFERENCE_MAX_PROMPT_CHARS
+            or parts[0].get("mediaType") not in (None, "text/plain")
+        ):
+            _reply(
+                agent,
+                reply_mailbox,
+                rpc_error(
+                    req_id,
+                    -32602,
+                    "send one non-empty text prompt no longer than "
+                    f"{FLOP_INFERENCE_MAX_PROMPT_CHARS} characters",
+                    field="message.parts",
+                ),
+            )
+            return
 
     configuration = params.get("configuration")
     return_immediately = (
